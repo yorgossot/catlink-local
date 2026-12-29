@@ -95,9 +95,12 @@ class HeartbeatDecodeTests(unittest.TestCase):
         for slots in (3, 6):
             raw = p.decode_heartbeat(v.heartbeat_body(slots=slots))
             self.assertEqual((raw["valid"], raw["reason"], raw["slot_count"]), (False, "unknown_layout", slots))
-        body = v.heartbeat_body(slots=4) + b"\x00"
-        raw = p.decode_heartbeat(body)
-        self.assertEqual((raw["valid"], raw["reason"], raw["body_len"]), (False, "unknown_layout", 65))
+        # Firmware 04.26+ appends 2 bytes (66-byte body for 4 slots): known offsets still
+        # decode; the extra bytes surface via the unmapped diagnostic, not a rejection.
+        raw = p.decode_heartbeat(v.heartbeat_body(slots=4) + b"\x06\x01")
+        self.assertTrue(raw["valid"])
+        self.assertEqual(raw["_unmapped"]["64"], 6)
+        self.assertEqual(raw["_unmapped"]["65"], 1)
         body = bytearray(v.heartbeat_body(slots=4))
         body[28] = 5     # says 5 slots but is 4-slot sized
         self.assertEqual(p.decode_heartbeat(bytes(body))["reason"], "unknown_layout")
@@ -162,6 +165,29 @@ class BuildStateTests(unittest.TestCase):
         st = self.state(state=0, occ=0x26)
         self.assertEqual((st["cleaning"], st["occupied"]), (False, True))
         self.assertIs(self.state(occ=0x22)["occupied"], True)
+
+    def test_night_hours_only_while_on(self):
+        # Off: hours are meaningless (byte 20 reads the 0xEF sentinel on 04.26).
+        st = self.state(night=0, night_start=239, night_end=6)
+        self.assertEqual((st["night_start"], st["night_start_min"], st["night_end"], st["night_end_min"]),
+                         (None, None, None, None))
+        # On with valid hours/minutes: published as read.
+        body = bytearray(v.heartbeat_body(night=1, night_start=22, night_end=6))
+        body[21], body[23] = 0, 0
+        st = p.build_state(p.decode_heartbeat(bytes(body)), None)
+        self.assertEqual((st["night_start"], st["night_start_min"], st["night_end"], st["night_end_min"]),
+                         (22, 0, 6, 0))
+
+    def test_child_lock_and_kitty_readback(self):
+        body = bytearray(v.heartbeat_body())
+        st = p.build_state(p.decode_heartbeat(bytes(body)), None)
+        self.assertIs(st["child_lock"], False)
+        self.assertIs(st["kitty"], False)
+        body[12] = 1
+        body[3] = 1
+        st = p.build_state(p.decode_heartbeat(bytes(body)), None)
+        self.assertIs(st["child_lock"], True)
+        self.assertIs(st["kitty"], True)
 
     def test_clock_formatting_and_guard(self):
         self.assertEqual(self.state(clock_h=9, clock_m=5)["box_clock"], "09:05")
@@ -275,6 +301,56 @@ class CommandBuilderTests(unittest.TestCase):
         self.assertEqual(self.build("litter_type", "MIXED"), b"\x01\x02")
         with self.assertRaises(ValueError):
             self.build("litter_type", "silica")
+
+
+class ClockBodyTests(unittest.TestCase):
+    def test_clock_body_matches_observed_command(self):
+        # 2026-12-26 is a Saturday (ISO weekday 6); 12:47 EST.
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        when = datetime(2026, 12, 26, 12, 47, 46, tzinfo=ZoneInfo("America/Toronto"))
+        self.assertEqual(p.clock_body(when), bytes([0, 26, 12, 26, 6, 12, 47, 46]))
+
+    def test_clock_body_rejects_naive_and_out_of_range(self):
+        from datetime import datetime
+        with self.assertRaises(ValueError):
+            p.clock_body(datetime(2026, 12, 26, 12, 47, 46))
+        from zoneinfo import ZoneInfo
+        with self.assertRaises(ValueError):
+            p.clock_body(datetime(1999, 12, 26, 12, 47, 46, tzinfo=ZoneInfo("UTC")))
+
+    def test_set_clock_registered_live_gated(self):
+        self.assertEqual(p.COMMANDS["set_clock"].command, 0x0D5A)
+        self.assertEqual(p.COMMANDS["set_clock"].gate, "live")
+
+
+class NightBodyTests(unittest.TestCase):
+    def test_night_on_off(self):
+        self.assertEqual(p.COMMANDS["night_mode"].command, 0x0E5A)
+        self.assertEqual(p.COMMANDS["night_mode"].gate, "live")
+        self.assertEqual(p.COMMANDS["night_mode"].builder("OFF"), b"\x01\x00")
+        self.assertEqual(p.COMMANDS["night_mode"].builder("22:00-06:00"),
+                         bytes([1, 1, 22, 0, 6, 0]))
+        self.assertEqual(p.COMMANDS["night_mode"].builder("23:30-07:45"),
+                         bytes([1, 1, 23, 30, 7, 45]))
+
+    def test_night_rejects_bad_payloads(self):
+        for bad in ("ON", "22-06", "24:00-06:00", "22:60-06:00", "22:00", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                p.COMMANDS["night_mode"].builder(bad)
+
+
+class ScheduledBodyTests(unittest.TestCase):
+    def test_scheduled_table(self):
+        self.assertEqual(p.COMMANDS["scheduled_mode"].command, 0x045A)
+        self.assertEqual(p.COMMANDS["scheduled_mode"].gate, "live")
+        self.assertEqual(p.COMMANDS["scheduled_mode"].builder("4|8:0:127|12:0:127|16:0:127|20:0:127"),
+                         bytes([1, 2, 4, 8, 0, 127, 12, 0, 127, 16, 0, 127, 20, 0, 127]))
+
+    def test_scheduled_rejects_bad_payloads(self):
+        for bad in ("4|8:0:127", "0", "24:0:127", "4|8:0:256|12:0:127|16:0:127|20:0:127", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                p.COMMANDS["scheduled_mode"].builder(bad)
 
 
 class OffsetTests(unittest.TestCase):

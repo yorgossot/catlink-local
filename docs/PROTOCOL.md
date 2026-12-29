@@ -143,8 +143,8 @@ Offsets are given for 4 slots, with the 5-slot offset where it differs.
 | **58 / 61** | **burial delay, minutes** | follows `0x3C5A` | **confirmed** |
 | 60 / 63 | visit counter | +1 per visit report, not per clean; **resets to 0 when the drawer is put back** | confirmed |
 
-Not yet identified: deodorant level, litter low, error/anti-pinch, and readbacks for child lock and kitty
-mode (their commands are acknowledged, but no heartbeat byte was seen to change).
+Child lock and kitty mode readbacks were found 2026-12-26: heartbeat offsets 12 and 3 flip with
+their commands (both directions). Not yet identified: deodorant level, litter low, error/anti-pinch.
 
 ## 5. Event frames from the box
 
@@ -195,8 +195,8 @@ the same moment. **observed** (once). Logged as `drawer_event`, not interpreted.
 
 ### Time request `0x2A5A` (`TIME_REQ_COMMAND`)
 
-Body `01 00`, seen once and never retried. The gateway does not answer it.
-**observed**
+Body `01 00`, seen on reconnect (and once earlier). The gateway does not
+answer it; the clock is set instead with `0x0D5A` (see Commands). **observed**
 
 ## 6. Commands to the box
 
@@ -209,19 +209,19 @@ same topic.
 | `0x015A` | pause | `01 00` | confirmed |
 | `0x015A` | cancel | `01 08` | confirmed |
 | `0x015A` | level litter | `01 04` | confirmed |
-| `0x045A` | mode | `01 00` automatic, `01 01` manual; scheduled = `01 02` + slot count + `hh mm mask` per slot | confirmed (scheduled observed, not sent by the gateway) |
+| `0x045A` | mode | `01 00` automatic, `01 01` manual; scheduled = `01 02` + slot count + `hh mm mask` per slot | confirmed (scheduled sent with the box's own slot table; heartbeat read back mode 2, then manual read back mode 1) |
 | `0x085A` | clean delay | `01` + minutes (app offers 1, 3, 5, 7, 10) | confirmed |
 | `0x285A` | litter type | `01 00` bentonite, `01 02` mixed | confirmed |
-| `0x0E5A` | night mode | `01 00` off; `01 01 hh mm hh mm` on with start and end | observed (not sent by the gateway) |
+| `0x0E5A` | night mode | `01 00` off; `01 01 hh mm hh mm` on with start and end | confirmed (sent 22:00-06:00; next heartbeat read back bytes 19-23 as `01 16 00 06 00`; OFF acknowledged) |
 | `0x235A` | indicator light | `01 01` on, `01 00` off | confirmed |
 | `0x075A` | notification sound | `01 01` / `01 00` | confirmed |
 | `0x2F5A` | continuous cleaning | `01 01` / `01 00` | confirmed |
 | `0x2E5A` | soft-stool burial | `01 01` / `01 00` | confirmed |
 | `0x3C5A` | burial delay | `01` + minutes | confirmed |
-| `0x055A` | child lock | `01 01` / `01 00` | observed (acknowledged; no readback) |
-| `0x335A` | kitty mode | `01 01` / `01 00` | observed (acknowledged; no readback) |
-| `0x245A` | info query | `01`; the reply carries signal text and the Wi-Fi network name | observed (not sent by the gateway) |
-| `0x0D5A` | set clock | calendar fields: year−2000, month, day, weekday, hh, mm, ss | unverified (reference only; not sent) |
+| `0x055A` | child lock | `01 01` / `01 00` | confirmed (heartbeat offset 12 flips with the command) |
+| `0x335A` | kitty mode | `01 01` / `01 00` | confirmed (heartbeat offset 3 flips with the command; enabling kitty forces manual mode (byte 11 0→1, hand icon) and disabling it restores the previous mode) |
+| `0x245A` | info query | `01`; the reply carries signal text and the Wi-Fi network name | confirmed (reply `00 2d 35 31 00 <SSID>` = signal `-51` dBm + SSID) |
+| `0x0D5A` | set clock | `00`, year−2000, month, day, ISO weekday, hh, mm, ss | confirmed (12:47 local; box ACKs with kind=2, body `0000`, and the next heartbeat reads the new time) |
 
 ## 7. Behaviour notes
 
@@ -235,6 +235,9 @@ same topic.
   over many visits. Every clean that happened in that time was commanded (button, or a `0x015A` clean
   sent by the gateway). The reading is that, in automatic mode, the cloud sends the clean command after a
   visit report; hence the example automation. **observed**
+- **Scheduled mode fires.** With a single slot set (13:32, Saturday mask `0x40`), the box started a
+  clean at the slot minute (state `01` in the heartbeat at 13:32:02) and ended it with `0x0B5A`
+  body `01 00` about 65 s later, on firmware 04.26. **confirmed**
 - **Bin full blocks cleaning.** While byte 10 is `01` the light blinks and the box refuses to clean.
   **confirmed**
 - **Drawer out is not "emptied".** Pulling the drawer out and back says nothing about whether the bin

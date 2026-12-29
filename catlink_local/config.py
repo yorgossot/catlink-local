@@ -12,6 +12,7 @@ import os
 import re
 import time
 import types
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 SLUG_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -169,6 +170,11 @@ def load(role, env=None):
     c.ha_user = _get(env, "CATLINK_HA_USER", "catlink")
     c.ha_pass_file = _credential(env, "CATLINK_HA_PASS_FILE", "ha_mqtt_pass")
     c.commands = _flag(env, "CATLINK_COMMANDS")
+    c.timezone = _get(env, "CATLINK_TIMEZONE", "America/Toronto")
+    try:
+        ZoneInfo(c.timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError("CATLINK_TIMEZONE must be an IANA time zone name") from None
     c.discovery_prefix = _topic(env, "CATLINK_DISCOVERY_PREFIX", "homeassistant")
     c.base = _topic(env, "CATLINK_BASE", "catlink/litterbox")
     c.node = _get(env, "CATLINK_NODE", "catlink_litterbox")

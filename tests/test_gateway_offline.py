@@ -365,19 +365,19 @@ class GatewayScenarioTests(unittest.TestCase):
             else:
                 check("NO actuators in sensor mode", not (ACTUATOR_COMPONENTS & components), sorted(components))
                 # stale command entities from an earlier CATLINK_COMMANDS=1 run are removed: an empty
-                # retained payload on each of the 16 command discovery topics
+                # retained payload on each of the 18 command discovery topics
                 cleared = sink.cleared()
                 cleared_ids = {t.split("/")[1] + "/" + t.split("/")[3] for t, _ in cleared}
                 expected = {"button/clean", "button/pause", "button/resume", "button/cancel", "button/level",
                             "select/mode", "select/litter_type", "number/clean_delay", "number/burial_minutes",
                             "switch/light", "switch/sound", "switch/continuous", "switch/burial",
-                            "switch/child_lock", "switch/kitty", "button/litter_reset"}
-                check("sensor mode clears the 16 command discovery topics (retained, empty)",
-                      cleared_ids == expected and len(cleared) == 16 and all(r for _, r in cleared)
+                            "switch/child_lock", "switch/kitty", "button/set_clock", "switch/night_mode", "button/litter_reset"}
+                check("sensor mode clears the 18 command discovery topics (retained, empty)",
+                      cleared_ids == expected and len(cleared) == 18 and all(r for _, r in cleared)
                       and all(t.startswith(PREFIX + "/") and t.split("/")[2] == NODE for t, _ in cleared),
                       sorted(cleared_ids ^ expected))
-                check("discovery log reports commands_cleared=16",
-                      published and published[0].get("commands_cleared") == 16, published[:1])
+                check("discovery log reports commands_cleared=18",
+                      published and published[0].get("commands_cleared") == 18, published[:1])
             unmapped_cfg = cfgs.get("sensor/unmapped_bytes", {})
             check("unmapped_bytes is diagnostic from BASE/diag",
                   unmapped_cfg.get("entity_category") == "diagnostic"

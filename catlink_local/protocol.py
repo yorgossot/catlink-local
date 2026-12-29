@@ -11,7 +11,9 @@ Frame envelope (every frame in both directions):
 FC header up to the checksum. Body byte 0 is 01 in every frame seen from this box.
 """
 import collections
+import datetime
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # ----------------------------------------------------------------------------------------------------
 # Envelope + frame selectors (generic; no device identifiers)
@@ -26,6 +28,8 @@ CLEAN_END_COMMAND = 0x0B5A      # body 0100 automatic clean, 0101 button/app, 01
 TIME_REQ_COMMAND = 0x2A5A
 DRAWER_EVENT_COMMAND = 0x295A   # body 0101 seen at waste-drawer reinsertion; known + logged, not
                                 # interpreted (nor is the heartbeat byte that flips with it)
+CLOCK_COMMAND = 0x0D5A          # body: 00, year-2000, month, day, ISO weekday, hh, mm, ss
+                                # (verified against a real ACK in gillohner/catlink-controller)
 
 # The box's own command-topic subscription: /ext/rrpc/+/{productKey}/{deviceName}/user/function/down_cmd.
 # The gateway learns {pk}/{dn} from it at runtime; they are never configured or stored.
@@ -68,8 +72,13 @@ def xor_of(data):
 #     deodorant             (deodorant/scent cartridge low)
 #     litter_low            (litter level low)
 #     error                 (fault / anti-pinch / safety trip)
-#     child_lock            (0x055a command exists; no heartbeat byte identified)
-#     kitty                 (0x335a command exists; no heartbeat byte identified)
+#   child_lock and kitty readbacks confirmed 2026-12-26: heartbeat offsets 12 and 3 flip with
+#   the 0x055a / 0x335a commands (ON and OFF both directions).
+#   Candidates from a passive sweep of 35 valid 4-slot heartbeats (2026-12-26), NOT mapped (one
+#   transition each): offset 53 read 1 while the box clock was wrong and flipped to 4 on the first
+#   heartbeat after the clock was set (possible clock-valid / timezone field); offset 57 read 0 only
+#   in the single state=1 (cleaning) sample, 1 otherwise (possible busy/ready flag). All other
+#   unmapped bytes were constant over the sweep. Re-check after toggling child_lock / kitty / deodorant.
 #   These stay unexposed until a byte is confirmed. Meanwhile their state still reaches the log: the full
 #   heartbeat hex is logged every ~100 s, and the diagnostic "unmapped bytes" entity surfaces any byte
 #   not covered by the table, so an event can be caught and mapped from history.
@@ -77,6 +86,8 @@ HFIELD = collections.namedtuple("HField", "offset name kind")
 HEARTBEAT_FIELDS = [
     HFIELD(1, "litter_type_raw", "u8"),     # 0x285a: 0 bentonite, 2 mixed
     HFIELD(2, "state_raw", "u8"),           # 0 idle,1 running,2 interrupted,3 paused,4 cancelling
+    HFIELD(3, "kitty", "onoff"),            # 0x335a; readback confirmed (flips with the command)
+    HFIELD(12, "child_lock", "onoff"),      # 0x055a; readback confirmed (flips with the command)
     HFIELD(7, "clean_delay", "u8"),         # minutes (0x085a)
     HFIELD(8, "occupied_raw", "u8"),        # 0x26 occupied, else 00 (0x22 seen once at an interruption)
     HFIELD(10, "bin_full", "onoff"),        # waste bin full (IR curtain); box refuses to clean while 1.
@@ -89,7 +100,9 @@ HEARTBEAT_FIELDS = [
     HFIELD(17, "scale_cg", "u8"),
     HFIELD(19, "night_mode", "onoff"),      # 0x0e5a
     HFIELD(20, "night_start", "u8"),        # quiet-hours start hour (low confidence; see docs/PROTOCOL.md)
+    HFIELD(21, "night_start_min", "u8"),    # quiet-hours start minute
     HFIELD(22, "night_end", "u8"),          # quiet-hours end hour (low confidence)
+    HFIELD(23, "night_end_min", "u8"),      # quiet-hours end minute
     HFIELD(26, "wifi_rssi", "s8"),          # Wi-Fi RSSI, signed dBm. Fixed offset.
     HFIELD(SLOT_COUNT_OFFSET, "slot_count", "u8"),
     HFIELD(41, "touch_raw", "u8"),          # shifts with slot count; used by the movement interlock
@@ -131,7 +144,7 @@ def decode_heartbeat(body):
     if len(body) <= SLOT_COUNT_OFFSET:
         return {"valid": False, "reason": "short_body"}
     slots = body[SLOT_COUNT_OFFSET]
-    if slots not in KNOWN_SLOT_COUNTS or len(body) != 52 + 3 * slots:
+    if slots not in KNOWN_SLOT_COUNTS or len(body) < 52 + 3 * slots:
         return {"valid": False, "reason": "unknown_layout", "slot_count": slots, "body_len": len(body)}
     raw = {}
     covered = set()
@@ -166,6 +179,19 @@ def build_state(raw, prev):
     state_raw = raw.get("state_raw")
     occ = raw.get("occupied_raw")
     state = dict(prev) if prev else {}
+    # Night hours are only meaningful while night mode is on: when off the box
+    # leaves byte 20 at a sentinel (0xEF / 239 seen on 04.26; 0xa8 once on 04.22)
+    # and byte 22 at whatever was last set. Publish null instead of a fake hour.
+    if raw.get("night_mode"):
+        night_start, night_start_min = raw.get("night_start"), raw.get("night_start_min")
+        night_end, night_end_min = raw.get("night_end"), raw.get("night_end_min")
+        if not (isinstance(night_start, int) and isinstance(night_end, int)
+                and 0 <= night_start <= 23 and 0 <= night_end <= 23
+                and isinstance(night_start_min, int) and isinstance(night_end_min, int)
+                and 0 <= night_start_min <= 59 and 0 <= night_end_min <= 59):
+            night_start = night_start_min = night_end = night_end_min = None
+    else:
+        night_start = night_start_min = night_end = night_end_min = None
     state.update({
         "state": STATES.get(state_raw, "unknown_%s" % state_raw),
         "cleaning": bool(state_raw == 1),
@@ -174,10 +200,14 @@ def build_state(raw, prev):
         "litter_type": LITTER_TYPES.get(raw.get("litter_type_raw"), "unknown"),
         "clean_delay": raw.get("clean_delay"),
         "night_mode": raw.get("night_mode"),
-        "night_start": raw.get("night_start"),
-        "night_end": raw.get("night_end"),
+        "night_start": night_start,
+        "night_start_min": night_start_min,
+        "night_end": night_end,
+        "night_end_min": night_end_min,
         "light": raw.get("light"),
         "sound": raw.get("sound"),
+        "kitty": raw.get("kitty"),
+        "child_lock": raw.get("child_lock"),
         "continuous": raw.get("continuous"),
         "burial": raw.get("burial"),
         "burial_minutes": raw.get("burial_minutes"),
@@ -213,6 +243,21 @@ def build_box_frame(command, body, box_mac_bytes):
 CMD = collections.namedtuple("Cmd", "command gate builder")
 
 
+def _night_body(payload):
+    """Night mode: 'OFF' -> 01 00; 'HH:MM-HH:MM' -> 01 01 sh sm eh em. Hours are never invented:
+    the HA switch's payload_on carries them explicitly."""
+    p = payload.strip()
+    if p.upper() in ("OFF", "0", "FALSE"):
+        return b"\x01\x00"
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})", p)
+    if m is None:
+        raise ValueError("night mode payload must be OFF or HH:MM-HH:MM")
+    sh, sm, eh, em = (int(v) for v in m.groups())
+    if not (0 <= sh <= 23 and 0 <= eh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59):
+        raise ValueError("night mode hours/minutes out of range")
+    return bytes([0x01, 0x01, sh, sm, eh, em])
+
+
 def _onoff_body(payload):
     p = payload.strip().upper()
     if p in ("ON", "1", "TRUE"):
@@ -226,12 +271,55 @@ def _const(body):
     return lambda payload: body
 
 
+# Set by the gateway from CATLINK_TIMEZONE at startup. Kept in protocol.py so the
+# routing table stays in one place; _clock_body refuses to guess a zone.
+CLOCK_ZONE = None
+
+
+def clock_body(when):
+    """Clock-set body for an aware datetime: 00, year-2000, month, day, ISO weekday, hh, mm, ss."""
+    if when.tzinfo is None or when.utcoffset() is None:
+        raise ValueError("clock body requires an aware datetime")
+    if not 2000 <= when.year <= 2255:
+        raise ValueError("year does not fit the clock protocol")
+    return bytes((0, when.year - 2000, when.month, when.day,
+                  when.isoweekday(), when.hour, when.minute, when.second))
+
+
+def _clock_body(payload):
+    if CLOCK_ZONE is None:
+        raise ValueError("CATLINK_TIMEZONE is not set")
+    return clock_body(datetime.datetime.now(CLOCK_ZONE))
+
+
 def _mode_body(payload):
     # Scheduled is intentionally NOT settable here: it needs a slot table that is not synthesised.
     m = {"automatic": b"\x01\x00", "auto": b"\x01\x00", "manual": b"\x01\x01"}.get(payload.strip().lower())
     if m is None:
         raise ValueError("mode must be automatic or manual")
     return m
+
+
+def _scheduled_body(payload):
+    """Scheduled mode: 'N|hh:mm:mask|hh:mm:mask|...' -> 01 02 + count + hh mm mask per slot.
+    The slot table is never invented: the caller supplies every slot explicitly."""
+    parts = payload.strip().split("|")
+    try:
+        count = int(parts[0])
+    except (ValueError, IndexError):
+        raise ValueError("scheduled payload must start with the slot count") from None
+    if count != len(parts) - 1 or not 1 <= count <= 8:
+        raise ValueError("scheduled payload slot count does not match its slots")
+    out = bytearray([0x01, 0x02, count])
+    for slot in parts[1:]:
+        m = re.fullmatch(r"(\d{1,2}):(\d{1,2}):(\d+)", slot)
+        if m is None:
+            raise ValueError("scheduled slots must be hh:mm:mask")
+        hh, mm, mask = (int(v) for v in m.groups())
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= mask <= 255):
+            raise ValueError("scheduled slot out of range")
+        out += bytes([hh, mm, mask])
+    return bytes(out)
 
 
 def _litter_body(payload):
@@ -274,6 +362,12 @@ COMMANDS = {
     "burial_minutes": CMD(0x3C5A, "live", _burial_minutes_body),
     "child_lock":     CMD(0x055A, "live", _onoff_body),
     "kitty":          CMD(0x335A, "live", _onoff_body),
-    # Night mode: OFF is 0x0e5a 0100. ON needs start/end hours; not exposed as a plain switch here to
-    # avoid synthesising hours. A future HA number/time pair can add it via this same table.
+    "set_clock":      CMD(CLOCK_COMMAND, "live", _clock_body),
+    "night_mode":     CMD(0x0E5A, "live", _night_body),
+    # Scheduled mode: the payload carries the full slot table explicitly
+    # ('4|8:0:127|12:0:127|16:0:127|20:0:127'); no HA entity, triggered by MQTT only.
+    "scheduled_mode": CMD(0x045A, "live", _scheduled_body),
+    # Info query: read-only, reply carries signal text + Wi-Fi network name.
+    # MQTT-only, no HA entity.
+    "info_query":     CMD(0x245A, "live", _const(b"\x01")),
 }

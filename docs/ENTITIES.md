@@ -99,8 +99,8 @@ weight. See [DESIGN.md](DESIGN.md) "Visit weight and deposit" and [PROTOCOL.md](
 | switch | sound | Notification sound | `switch.catlink_open_x_notification_sound` | ON / OFF |
 | switch | continuous | Continuous cleaning | `switch.catlink_open_x_continuous_cleaning` | ON / OFF |
 | switch | burial | Soft-stool burial | `switch.catlink_open_x_soft_stool_burial` | ON / OFF |
-| switch | child_lock | Child lock | `switch.catlink_open_x_child_lock` | ON / OFF, optimistic (no readback) |
-| switch | kitty | Kitty mode | `switch.catlink_open_x_kitty_mode` | ON / OFF, optimistic (no readback) |
+| switch | child_lock | Child lock | `switch.catlink_open_x_child_lock` | ON / OFF (heartbeat readback) |
+| switch | kitty | Kitty mode | `switch.catlink_open_x_kitty_mode` | ON / OFF (heartbeat readback) |
 | button | litter_reset | Litter reset (scale zeroed empty) | `button.catlink_open_x_litter_reset_scale_zeroed_empty` | payload `PRESS`; gateway-internal, never reaches the box. Press after a full litter change (see DESIGN.md) |
 
 With commands off these entities are not discovered, the gateway does not subscribe to `BASE/+/set`, and

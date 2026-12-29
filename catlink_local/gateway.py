@@ -57,6 +57,7 @@ from .cats import CatTracker, display_name, v2_path_for
 from .log import configure as configure_log
 from .log import log
 from .mqtt_min import MAX_PACKET, HaMqtt, encode_length
+from . import protocol as protocol_mod
 from .protocol import (CLEAN_END_COMMAND, COMMAND_TOPIC_RE, COMMANDS, DRAWER_EVENT_COMMAND,
                        HEARTBEAT_COMMAND, TIME_REQ_COMMAND, VISIT_COMMAND, build_box_frame, build_state,
                        decode_heartbeat, frame_fields)
@@ -110,6 +111,8 @@ def configure(cfg):
     BOX_BIND = (cfg.box_bind_ip, cfg.box_bind_port)
     BOX_MAC_BYTES = cfg.box_mac_bytes
     COMMANDS_ENABLED = bool(cfg.commands)
+    from zoneinfo import ZoneInfo
+    protocol_mod.CLOCK_ZONE = ZoneInfo(cfg.timezone)
     DISCOVERY_PREFIX = cfg.discovery_prefix
     BASE = cfg.base
     NODE = cfg.node
@@ -1808,12 +1811,6 @@ def command_discovery():
                     "value_template": "{{ 'ON' if value_json.%s else 'OFF' }}" % object_id})
         return ("switch", object_id, cfg)
 
-    def optimistic_switch(object_id, name):
-        # No heartbeat readback is mapped for these, so HA keeps the last commanded state.
-        cfg = base(object_id, name)
-        cfg.update({"payload_on": "ON", "payload_off": "OFF", "optimistic": True})
-        return ("switch", object_id, cfg)
-
     def select(object_id, name, options, tmpl):
         cfg = base(object_id, name)
         cfg.update({"options": options, "state_topic": STATE_TOPIC, "value_template": tmpl})
@@ -1842,8 +1839,16 @@ def command_discovery():
         switch("sound", "Notification sound"),
         switch("continuous", "Continuous cleaning"),
         switch("burial", "Soft-stool burial"),
-        optimistic_switch("child_lock", "Child lock"),
-        optimistic_switch("kitty", "Kitty mode"),
+        switch("child_lock", "Child lock"),
+        switch("kitty", "Kitty mode"),
+        button("set_clock", "Set clock", "mdi:clock-sync"),
+        # Night mode: ON carries the quiet-hours window explicitly in its payload (the box needs
+        # HH:MM-HH:MM); OFF is 0x0e5a 01 00. Edit payload_on here to change the default window.
+        ("switch", "night_mode", {**base("night_mode", "Night mode"),
+                                  "payload_on": "22:00-06:00", "payload_off": "OFF",
+                                  "state_topic": STATE_TOPIC,
+                                  "value_template": "{{ 'ON' if value_json.night_mode else 'OFF' }}",
+                                  "icon": "mdi:weather-night"}),
         # Gateway-internal (never reaches the box): after a full litter change with the box power-cycled
         # on an EMPTY drum, drop the carried re-zero offset. Its topic is subscribed in both builds.
         button("litter_reset", "Litter reset (scale zeroed empty)", "mdi:scale-off"),

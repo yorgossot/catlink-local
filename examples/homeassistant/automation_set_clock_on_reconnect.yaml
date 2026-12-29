@@ -1,0 +1,42 @@
+# Reset the box clock after a power cycle. The box's clock resets to 00:00 on boot
+# and asks for the time (0x2a5a); the gateway deliberately does not answer it.
+# This automation presses Set clock instead, in Home Assistant -- the gateway
+# itself never auto-fires.
+#
+# Entity ids verified against the live system 2026-12-26 (sensor.catlink_open_x_box_clock,
+# button.mudroom_catlink_open_x_set_clock -- the button carries an area prefix).
+# Requires CATLINK_COMMANDS=1 (the Set clock button exists only then).
+#
+# Paste into automations.yaml (or create a new automation in the UI and paste in
+# YAML mode).
+#
+# How it behaves:
+# - fires when the Box clock sensor reads 00:00 -- the reset signature. (Not on
+#   unavailable->value: a quick power cycle keeps the last heartbeat fresh for
+#   300 s, so availability never flips and the sensor just jumps to 00:00.)
+# - waits 5 s so the box session is live and subscribed before the press;
+# - the press still passes the gateway's session-live + subscribed gate, and
+#   uses CATLINK_TIMEZONE (America/Toronto by default) for the time.
+# The clock only affects scheduled slots and night-mode hours; manual and
+# automatic cleaning do not depend on it.
+
+- id: catlink_set_clock_on_reconnect
+  alias: 'CATLINK: set clock after power cycle'
+  description: >-
+    When the box reconnects with its clock reset to 00:00, press Set clock so
+    scheduled slots and night-mode hours run on the right time.
+  mode: restart
+  triggers:
+  - trigger: state
+    entity_id: sensor.catlink_open_x_box_clock
+    to: '00:00'
+  conditions:
+  - condition: state
+    entity_id: sensor.catlink_open_x_box_clock
+    state: '00:00'
+  actions:
+  - delay:
+      seconds: 5
+  - action: button.press
+    target:
+      entity_id: button.mudroom_catlink_open_x_set_clock
